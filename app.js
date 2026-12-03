@@ -1,7 +1,7 @@
 'use strict';
 /* Crypto Tracker PWA — runs entirely in the browser. Data lives in this device's storage only. */
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const STORE_KEY = 'ctt.pwa.v1';
 
 // ---------------------------------------------------------------- config
@@ -62,7 +62,7 @@ function freshDB() {
   return {
     settings: { coingecko_key: '', etherscan_key: '', tax_rate: '31.4', exempt_threshold: '305', swap_basis: 'market' },
     wallets: [], txs: [], assets, prices: {}, manualPrices: {}, histFetched: {},
-    current: { t: 0, data: {} }, nextId: 1, nextWalletId: 1, lastSync: null,
+    current: { t: 0, data: {} }, nextId: 1, nextWalletId: 1, lastSync: null, deleted: {},
   };
 }
 function loadDB() {
@@ -78,10 +78,16 @@ function loadDB() {
   return freshDB();
 }
 let DB = loadDB();
-function saveDB() {
+function saveDB(changed = true) {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(DB)); }
   catch (e) { alert('Could not save data on this device: ' + e.message); }
+  if (changed && typeof scheduleCloudSync === 'function') scheduleCloudSync();
 }
+// Ids that stay unique across devices (old small ids keep working).
+const newId = () => Math.max(DB.nextId || 1, Date.now() * 1000 + Math.floor(Math.random() * 1000));
+const bumpId = id => { DB.nextId = Math.max(DB.nextId || 1, id + 1); return id; };
+const touch = o => { o.u = Date.now(); return o; };
+const tomb = key => { (DB.deleted ||= {})[key] = Date.now(); };
 
 // ---------------------------------------------------------------- utils
 const $ = s => document.querySelector(s);
@@ -272,10 +278,13 @@ async function fetchZEC(w) {
 const FETCHERS = { evm: fetchEVM, btc: fetchBTC, zec: fetchZEC };
 
 function mergeRows(rows) {
-  const have = new Set(DB.txs.map(t => t.uid)); let added = 0;
+  const addrOf = id => ((DB.wallets.find(w => w.id === id) || {}).address || '').toLowerCase();
+  const k = t => `${t.chain}|${(t.hash || '').toLowerCase()}|${t.chain === 'bitcoin' ? '' : addrOf(t.wallet_id)}`;
+  const have = new Set(DB.txs.map(t => t.uid)), haveK = new Set(DB.txs.filter(t => t.hash).map(k));
+  let added = 0;
   for (const r of rows) {
-    if (have.has(r.uid)) continue;
-    DB.txs.push({ eur_fiat: null, eur_fee: null, reviewed: 0, ...r, id: DB.nextId++ }); have.add(r.uid); added++;
+    if (have.has(r.uid) || haveK.has(k(r)) || (DB.deleted || {})['tx:' + r.uid]) continue;
+    DB.txs.push(touch({ eur_fiat: null, eur_fee: null, reviewed: 0, ...r, id: bumpId(newId()) })); have.add(r.uid); haveK.add(k(r)); added++;
   }
   return added;
 }
@@ -327,7 +336,7 @@ async function refreshCurrent(force = false) {
   if (!force && Date.now() - DB.current.t < 5 * 60000 && ids.every(i => DB.current.data[i])) return;
   const d = await cg(`/simple/price?ids=${ids.join(',')}&vs_currencies=eur&include_24hr_change=true`);
   for (const [k, v] of Object.entries(d)) DB.current.data[k] = { eur: v.eur, ch24: v.eur_24h_change };
-  DB.current.t = Date.now(); saveDB();
+  DB.current.t = Date.now(); saveDB(false);
 }
 
 // ---------------------------------------------------------------- sync job
@@ -336,6 +345,7 @@ async function runSync() {
   if (syncing) return; syncing = true; LOG = [];
   $('#syncBtn').disabled = true; $('#syncBtn').textContent = 'Syncing…'; $('#syncDlg').showModal();
   try {
+    if (cloudReady()) { log('Pulling changes from your other devices…'); try { await cloudSync(true); log('  ' + SYNC.status); } catch (e) { log('  sync: ' + e.message); } }
     if (!DB.wallets.length) log('No wallets yet: add your public addresses in Settings.');
     for (const w of DB.wallets) {
       const cfg = CHAINS[w.chain] || {}, f = FETCHERS[cfg.kind];
@@ -351,7 +361,7 @@ async function runSync() {
     }
     for (const cid of needed.keys()) {
       if (Date.now() - (DB.histFetched[cid] || 0) < 6 * 3600000) continue;
-      try { log(`  ${cid}: ${await fetchHistory(cid)} daily prices`); saveDB(); }
+      try { log(`  ${cid}: ${await fetchHistory(cid)} daily prices`); saveDB(false); }
       catch (e) { log(`  ${cid}: ${e.message}`); }
     }
     const missing = [];
@@ -363,7 +373,8 @@ async function runSync() {
     }
     log('Current prices…');
     try { await refreshCurrent(true); } catch (e) { log('  ' + e.message); }
-    DB.lastSync = Date.now(); saveDB();
+    DB.lastSync = Date.now(); saveDB(false);
+    if (cloudReady()) { log('Saving to your other devices…'); try { await cloudSync(true); log('  ' + SYNC.status); } catch (e) { log('  sync: ' + e.message); } }
     log('Done.');
   } catch (e) { log('ERROR: ' + e.message); }
   finally {
@@ -681,8 +692,8 @@ function saveTx() {
     in_amount: num($('#dInAmt').value), in_asset: up($('#dInAsset').value), out_amount: num($('#dOutAmt').value), out_asset: up($('#dOutAsset').value),
     fee_amount: num($('#dFeeAmt').value), fee_asset: up($('#dFeeAsset').value) };
   if (isNaN(full.ts)) return alert('Please enter a date.');
-  if (!editing) DB.txs.push({ ...full, id: DB.nextId++, uid: 'manual:' + Date.now() + Math.random(), source: 'manual', wallet_id: null, counterparty: '' });
-  else Object.assign(editing, editing.source === 'manual' ? full : common);
+  if (!editing) DB.txs.push(touch({ ...full, id: bumpId(newId()), uid: 'manual:' + Date.now() + Math.random(), source: 'manual', wallet_id: null, counterparty: '' }));
+  else touch(Object.assign(editing, editing.source === 'manual' ? full : common));
   saveDB(); $('#txDlg').close(); render();
 }
 
@@ -798,16 +809,175 @@ function renderSetup() {
     <b style="width:70px">${esc(S)}${used.has(S) ? '' : ' <span class="muted small">·</span>'}</b>
     <input value="${esc(a.coingecko_id || '')}" placeholder="coingecko id" onchange="saveAsset('${esc(S)}', this.value, null)" style="flex:1">
     <label class="check small"><input type="checkbox" ${a.ignored ? 'checked' : ''} onchange="saveAsset('${esc(S)}', null, this.checked)"> Ignore</label></div>`; }).join('');
+  const on = cloudConfigured();
+  $('#cForm').classList.toggle('hidden', on); $('#cOn').classList.toggle('hidden', !on);
+  if (on) $('#cRepoTxt').textContent = SYNC.repo + (sessionPass ? '' : ' (passphrase needed)');
+  setSyncStatus(SYNC.status);
   $('#version').textContent = `Crypto Tracker v${APP_VERSION} · ${DB.txs.length} transactions · last sync ${DB.lastSync ? new Date(DB.lastSync).toLocaleString('fr-FR') : 'never'}`;
 }
-window.delWallet = id => { if (confirm('Remove this wallet? Its transactions stay in the ledger.')) { DB.wallets = DB.wallets.filter(w => w.id !== id); saveDB(); renderSetup(); } };
+window.delWallet = id => { if (confirm('Remove this wallet? Its transactions stay in the ledger.')) { const w = DB.wallets.find(x => x.id === id); if (w) tomb('w:' + w.chain + '|' + w.address.toLowerCase()); DB.wallets = DB.wallets.filter(w => w.id !== id); saveDB(); renderSetup(); } };
 window.saveAsset = (sym, id, ignored) => {
   const S = (sym || '').trim().toUpperCase(); if (!S) return;
   const a = DB.assets[S] ||= { coingecko_id: '', ignored: 0 };
   if (id !== null) { const n = id.trim(); if (n !== a.coingecko_id) delete DB.histFetched[a.coingecko_id]; a.coingecko_id = n; }
   if (ignored !== null) a.ignored = ignored ? 1 : 0;
-  saveDB(); renderSetup();
+  touch(a); saveDB(); renderSetup();
 };
+
+// ---------------------------------------------------------------- device sync (encrypted file in a private GitHub repo)
+/* The whole database is encrypted on the device (AES-256-GCM, key derived from your passphrase with PBKDF2)
+   and stored as one file in a private repo. GitHub only ever sees ciphertext. The token and passphrase stay
+   on each device and are never uploaded. Merging is per record, so edits made on two devices are both kept. */
+const SYNC_KEY = 'ctt.sync.v1';
+const SYNC_FILE = 'crypto-tracker-data.json';
+const SYNC = Object.assign({ repo: '', token: '', pass: '', remember: true, sha: null, at: null, status: 'Not connected', busy: false },
+  (() => { try { return JSON.parse(localStorage.getItem(SYNC_KEY)) || {}; } catch (e) { return {}; } })());
+SYNC.busy = false;
+let sessionPass = SYNC.pass || '';
+function saveSyncCfg() {
+  const { repo, token, remember, sha, at, status } = SYNC;
+  localStorage.setItem(SYNC_KEY, JSON.stringify({ repo, token, remember, sha, at, status, pass: remember ? sessionPass : '' }));
+}
+const cloudConfigured = () => !!(SYNC.repo && SYNC.token);
+const cloudReady = () => cloudConfigured() && !!sessionPass;
+
+const b64e = buf => { const b = new Uint8Array(buf); let s = ''; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000)); return btoa(s); };
+const b64d = str => Uint8Array.from(atob(str.replace(/\s/g, '')), c => c.charCodeAt(0));
+const keyCache = {};
+async function deriveKey(pass, saltB64) {
+  const id = pass + '|' + saltB64;
+  if (keyCache[id]) return keyCache[id];
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return keyCache[id] = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: b64d(saltB64), iterations: 310000, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function encryptDB(data, saltB64) {
+  saltB64 ||= b64e(crypto.getRandomValues(new Uint8Array(16)));
+  const iv = crypto.getRandomValues(new Uint8Array(12)), key = await deriveKey(sessionPass, saltB64);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(data)));
+  return { app: 'crypto-tracker', v: 1, kdf: 'PBKDF2-SHA256-310000', salt: saltB64, iv: b64e(iv), ct: b64e(ct), at: new Date().toISOString() };
+}
+async function decryptDB(env) {
+  const key = await deriveKey(sessionPass, env.salt);
+  try {
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64d(env.iv) }, key, b64d(env.ct));
+    return JSON.parse(new TextDecoder().decode(pt));
+  } catch (e) { throw new Error('Wrong passphrase (the synced data could not be decrypted). Nothing was uploaded.'); }
+}
+
+async function gh(method, body, sha) {
+  const url = `https://api.github.com/repos/${SYNC.repo}/contents/${SYNC_FILE}`;
+  const r = await fetch(url + (method === 'GET' ? '?t=' + Date.now() : ''), {
+    method, cache: 'no-store',
+    headers: { Authorization: 'Bearer ' + SYNC.token, Accept: 'application/vnd.github+json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify({ message: 'sync ' + new Date().toISOString(), content: btoa(JSON.stringify(body)), ...(sha ? { sha } : {}) }) : undefined,
+  });
+  if (method === 'GET' && r.status === 404) {
+    // 404 is either "no file yet" or "no access to the repo": tell them apart
+    const rr = await fetch(`https://api.github.com/repos/${SYNC.repo}`, { cache: 'no-store', headers: { Authorization: 'Bearer ' + SYNC.token } });
+    if (rr.status === 404) throw new Error(`Repo ${SYNC.repo} not found, or the token can't access it.`);
+    if (rr.status === 401) throw new Error('GitHub token rejected (expired or mistyped).');
+    return null;
+  }
+  if (r.status === 401) throw new Error('GitHub token rejected (expired or mistyped).');
+  if (r.status === 403) throw new Error("The token doesn't have write access. Give it Contents: Read and write on this repo.");
+  if (r.status === 409 || r.status === 422) { const e = new Error('conflict'); e.conflict = true; throw e; }
+  if (!r.ok) throw new Error('GitHub error ' + r.status);
+  return r.json();
+}
+
+// Record-level merge: newest version of each record wins; deletions win over older versions.
+function mergeDB(L, R) {
+  const out = { ...freshDB(), ...L };
+  const del = { ...(R.deleted || {}) };
+  for (const [k, v] of Object.entries(L.deleted || {})) del[k] = Math.max(del[k] || 0, v);
+  out.deleted = del;
+  const pick = (a, b) => !a ? b : !b ? a : ((b.u || 0) > (a.u || 0) ? b : a);
+  const mergeList = (la, ra, keyOf, tombKey) => {
+    const m = new Map();
+    for (const x of ra || []) m.set(keyOf(x), x);
+    for (const x of la || []) m.set(keyOf(x), pick(x, m.get(keyOf(x))));
+    return [...m.values()].filter(x => !(del[tombKey(x)] >= (x.u || 0)));
+  };
+  out.txs = mergeList(L.txs, R.txs, t => t.uid, t => 'tx:' + t.uid);
+  out.wallets = mergeList(L.wallets, R.wallets, w => w.chain + '|' + w.address.toLowerCase(), w => 'w:' + w.chain + '|' + w.address.toLowerCase());
+  // the same tx fetched on two devices before they synced: keep one
+  const seen = new Map(), addr = {}; out.wallets.forEach(w => addr[w.id] = w.address.toLowerCase());
+  for (const w of R.wallets || []) addr[w.id] ||= w.address.toLowerCase();
+  out.txs = out.txs.filter(t => {
+    if (!t.hash || t.source === 'manual') return true;
+    const k = `${t.chain}|${t.hash.toLowerCase()}|${t.chain === 'bitcoin' ? '' : addr[t.wallet_id] || t.wallet_id}`;
+    const o = seen.get(k); if (!o) { seen.set(k, t); return true; }
+    if ((t.u || 0) > (o.u || 0)) { Object.assign(o, t); }
+    return false;
+  });
+  const ids = new Set();
+  for (const t of out.txs) { if (ids.has(t.id)) t.id = newId() + ids.size; ids.add(t.id); }
+  out.assets = { ...(R.assets || {}) };
+  for (const [k, a] of Object.entries(L.assets || {})) out.assets[k] = pick(a, out.assets[k]);
+  out.settings = ((R.settings || {})._u || 0) > ((L.settings || {})._u || 0) ? { ...L.settings, ...R.settings } : { ...R.settings, ...L.settings };
+  const deep = (a, b) => { const o = { ...(b || {}) }; for (const [k, v] of Object.entries(a || {})) o[k] = { ...(o[k] || {}), ...v }; return o; };
+  out.prices = deep(L.prices, R.prices);
+  out.manualPrices = deep(L.manualPrices, R.manualPrices);
+  out.histFetched = { ...(R.histFetched || {}) };
+  for (const [k, v] of Object.entries(L.histFetched || {})) out.histFetched[k] = Math.max(out.histFetched[k] || 0, v);
+  out.current = ((R.current || {}).t || 0) > ((L.current || {}).t || 0) ? R.current : L.current;
+  out.nextId = Math.max(L.nextId || 1, R.nextId || 1, ...out.txs.map(t => t.id + 1));
+  out.nextWalletId = Math.max(L.nextWalletId || 1, R.nextWalletId || 1);
+  out.lastSync = Math.max(L.lastSync || 0, R.lastSync || 0) || null;
+  return out;
+}
+
+async function cloudSync(quiet = false) {
+  if (!cloudConfigured()) return;
+  if (!sessionPass) { if (quiet) return; askPass(); if (!sessionPass) return; }
+  if (SYNC.busy) return;
+  SYNC.busy = true; setSyncStatus('Syncing…');
+  try {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const remote = await gh('GET');
+      let salt = null, sha = null;
+      if (remote) {
+        const env = JSON.parse(new TextDecoder().decode(b64d(remote.content)));
+        const rdb = await decryptDB(env);         // throws on wrong passphrase → never overwrite
+        salt = env.salt; sha = remote.sha;
+        DB = mergeDB(DB, rdb); saveDB(false);
+      }
+      try {
+        const res = await gh('PUT', await encryptDB(DB, salt), sha);
+        SYNC.sha = res.content.sha; SYNC.at = Date.now();
+        setSyncStatus('Synced ' + new Date(SYNC.at).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }));
+        break;
+      } catch (e) { if (!e.conflict || attempt === 3) throw e; await sleep(800); } // changed elsewhere meanwhile: pull again
+    }
+  } catch (e) {
+    setSyncStatus('Sync error: ' + e.message); throw e;
+  } finally { SYNC.busy = false; saveSyncCfg(); render(); }
+}
+let syncTimer = null;
+function scheduleCloudSync() {
+  if (!cloudReady()) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => cloudSync(true).catch(() => {}), 2500);
+}
+function setSyncStatus(t) { SYNC.status = t; const el = $('#syncStatus'); if (el) el.textContent = t; }
+function askPass() {
+  const p = prompt('Sync passphrase (the one you chose when setting up sync):');
+  if (p) { sessionPass = p; saveSyncCfg(); }
+}
+function cloudDisconnect() {
+  Object.assign(SYNC, { repo: '', token: '', sha: null, at: null, status: 'Not connected' }); sessionPass = ''; saveSyncCfg();
+}
+async function cloudConnect() {
+  const repo = $('#cRepo').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, ''), token = $('#cToken').value.trim(), pass = $('#cPass').value;
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return alert('Repo must look like username/crypto-tracker-data');
+  if (!token) return alert('Paste your GitHub token.');
+  if (pass.length < 8) return alert('Choose a passphrase of at least 8 characters, and write it down. Without it the synced data cannot be recovered.');
+  Object.assign(SYNC, { repo, token, remember: $('#cRemember').checked }); sessionPass = pass; saveSyncCfg();
+  try { await cloudSync(); $('#cToken').value = ''; $('#cPass').value = ''; }
+  catch (e) { if (/Wrong passphrase|not found|rejected/.test(e.message)) { cloudDisconnect(); setSyncStatus('Not connected: ' + e.message); } }
+  renderSetup();
+}
 
 // ---------------------------------------------------------------- navigation & wiring
 let TAB = 'portfolio';
@@ -843,14 +1013,14 @@ function init() {
   $('#dType').onchange = setFiatLabels;
   $('#dCancel').onclick = () => $('#txDlg').close();
   $('#dSave').onclick = saveTx;
-  $('#dDelete').onclick = () => { if (confirm('Delete this manual transaction?')) { DB.txs = DB.txs.filter(t => t !== editing); saveDB(); $('#txDlg').close(); render(); } };
+  $('#dDelete').onclick = () => { if (confirm('Delete this manual transaction?')) { tomb('tx:' + editing.uid); DB.txs = DB.txs.filter(t => t !== editing); saveDB(); $('#txDlg').close(); render(); } };
   $('#taxYear').onchange = renderTax;
   $('#taxCsv').onclick = exportTax;
   $('#pfSave').onclick = () => {
     const S = $('#pfSym').value.trim().toUpperCase(), d = $('#pfDate').value, p = num($('#pfEur').value);
     if (!S || !d || p == null) return alert('Enter a symbol, a date and a price.');
     const key = cidOf(S) || 'manual:' + S; (DB.manualPrices[key] ||= {})[d] = p;
-    if (!DB.assets[S]) DB.assets[S] = { coingecko_id: '', ignored: 0 };
+    if (!DB.assets[S]) DB.assets[S] = touch({ coingecko_id: '', ignored: 0 });
     saveDB(); renderTax();
   };
   $('#wAdd').onclick = () => {
@@ -858,12 +1028,13 @@ function init() {
     if (!addr) return alert('Paste a public address.');
     if (CHAINS[chain].kind === 'evm') { if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) return alert('An EVM address looks like 0x followed by 40 characters.'); addr = addr.toLowerCase(); }
     if (DB.wallets.some(w => w.chain === chain && w.address.toLowerCase() === addr.toLowerCase())) return alert('Already added.');
-    DB.wallets.push({ id: DB.nextWalletId++, chain, address: addr, label: $('#wLabel').value.trim() || CHAINS[chain].name });
+    const wid = Math.max(DB.nextWalletId || 1, Date.now()); DB.nextWalletId = wid + 1;
+    DB.wallets.push(touch({ id: wid, chain, address: addr, label: $('#wLabel').value.trim() || CHAINS[chain].name }));
     $('#wAddr').value = ''; $('#wLabel').value = ''; saveDB(); renderSetup();
   };
   $('#sSave').onclick = () => {
     Object.assign(DB.settings, { coingecko_key: $('#sCg').value.trim(), etherscan_key: $('#sEth').value.trim(),
-      tax_rate: String(num($('#sRate').value) ?? 31.4), exempt_threshold: String(num($('#sThr').value) ?? 305), swap_basis: $('#sBasis').value });
+      tax_rate: String(num($('#sRate').value) ?? 31.4), exempt_threshold: String(num($('#sThr').value) ?? 305), swap_basis: $('#sBasis').value, _u: Date.now() });
     saveDB(); $('#sMsg').textContent = 'Saved.'; setTimeout(() => $('#sMsg').textContent = '', 2000);
   };
   $('#aAdd').onclick = () => { saveAsset($('#aSym').value, $('#aId').value, null); $('#aSym').value = ''; $('#aId').value = ''; };
@@ -872,11 +1043,17 @@ function init() {
   $('#fileDb').onchange = async e => { const f = e.target.files[0]; e.target.value = ''; if (f) try { await importDesktopDb(f); } catch (err) { $('#dataMsg').textContent = 'Import failed: ' + err.message; } };
   $('#fileJson').onchange = async e => { const f = e.target.files[0]; e.target.value = ''; if (f) try { await importBackup(f); } catch (err) { $('#dataMsg').textContent = 'Restore failed: ' + err.message; } };
   $('#expJson').onclick = exportBackup;
-  $('#wipe').onclick = () => { if (confirm('Erase ALL data stored by this app on this device? Export a backup first if unsure.')) { DB = freshDB(); saveDB(); render(); } };
+  $('#cConnect').onclick = cloudConnect;
+  $('#cSync').onclick = () => cloudSync().catch(e => alert(e.message));
+  $('#cOff').onclick = () => { if (confirm('Stop syncing on this device? Data stays on this device and on GitHub.')) { cloudDisconnect(); renderSetup(); } };
+  $('#wipe').onclick = () => { if (confirm('Erase ALL data stored by this app on this device? This also disconnects sync on this device (your synced copy on GitHub is kept).')) { cloudDisconnect(); DB = freshDB(); saveDB(false); render(); } };
 
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
-  show(DB.txs.length || DB.wallets.length ? 'portfolio' : 'setup');
+  show(DB.txs.length || DB.wallets.length || cloudConfigured() ? 'portfolio' : 'setup');
+  // pull changes from other devices when the app opens or comes back to the foreground
+  if (cloudConfigured()) cloudSync(false).catch(() => {});
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && cloudReady()) cloudSync(true).catch(() => {}); });
   // refresh live prices quietly when the app opens
   if (DB.txs.length && navigator.onLine !== false) refreshCurrent(false).then(render).catch(() => {});
 }
