@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Crypto Tracker</title>
+<meta name="theme-color" content="#0f1115">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Crypto">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="top">
+  <h1 id="title">Portfolio</h1>
+  <button class="btn" id="syncBtn">⟳ Sync</button>
+</header>
+
+<main>
+  <!-- PORTFOLIO / PnL -->
+  <section id="tab-portfolio">
+    <div class="hero card">
+      <div class="muted small">Portfolio value</div>
+      <div class="big" id="pfTotal">–</div>
+      <div id="pfPnl" class="pnl-line"></div>
+      <div class="chips" id="pfChips"></div>
+    </div>
+
+    <div class="card">
+      <div class="row between">
+        <h2>Performance</h2>
+        <div class="seg" id="periodSeg">
+          <button data-p="7">7D</button><button data-p="30">1M</button><button data-p="90">3M</button>
+          <button data-p="ytd">YTD</button><button data-p="all" class="on">All</button>
+        </div>
+      </div>
+      <div id="chart"></div>
+      <div id="periodPnl" class="small"></div>
+    </div>
+
+    <div class="kpis" id="pfKpis"></div>
+
+    <h2 class="section-title">Assets</h2>
+    <div id="assetList"></div>
+    <div class="card hidden" id="pfWarn"><h2>Data checks</h2><div></div></div>
+    <p class="hint">PnL uses a weighted-average purchase cost per asset. Swaps are valued at market price on the day (change this in Settings). This is a performance view: your French tax is calculated separately in the Tax tab.</p>
+  </section>
+
+  <!-- TRANSACTIONS -->
+  <section id="tab-txs" class="hidden">
+    <div class="row wrap gap">
+      <select id="fType"><option value="">All types</option></select>
+      <label class="check"><input type="checkbox" id="fTodo"> Needs attention</label>
+      <label class="check"><input type="checkbox" id="fIgnored"> Show ignored</label>
+    </div>
+    <div class="row gap" style="margin:10px 0">
+      <button class="btn ghost" id="addTxBtn">+ Add manually</button>
+      <button class="btn ghost" id="ledgerCsv">Export CSV</button>
+    </div>
+    <div id="txList"></div>
+    <p id="txEmpty" class="muted hidden">No transactions yet. Add your public addresses in <b>Settings</b> (or import your desktop database), then tap <b>Sync</b>.</p>
+  </section>
+
+  <!-- TAX -->
+  <section id="tab-tax" class="hidden">
+    <div class="row between">
+      <label class="check">Tax year <select id="taxYear"></select></label>
+      <button class="btn ghost" id="taxCsv">Export 2086 CSV</button>
+    </div>
+    <div class="kpis" id="taxKpis"></div>
+    <div class="card"><h2>Taxable disposals (form 2086)</h2>
+      <div id="taxNone" class="muted">No taxable disposal this year. Swaps between cryptos and transfers between your own wallets are not taxable in France. Only selling for euros or paying for goods and services with crypto counts.</div>
+      <div class="hscroll"><table id="taxTable" class="hidden"></table></div>
+    </div>
+    <div class="card hidden" id="taxWarn"><h2>Data checks</h2><div></div></div>
+    <div class="card hidden" id="priceFix"><h2>Add a missing price</h2>
+      <div class="grid2">
+        <input id="pfSym" placeholder="Symbol e.g. ZEC">
+        <input id="pfDate" type="date">
+        <input id="pfEur" placeholder="Price in €" inputmode="decimal">
+        <button class="btn" id="pfSave">Save price</button>
+      </div>
+    </div>
+    <p class="hint"><b>How it's calculated (art. 150 VH bis CGI).</b> At each taxable disposal: gain = sale price − fees − (net total acquisition cost × sale price ÷ total portfolio value at that moment). The acquisition cost is then reduced by the fraction used. Swaps between cryptos don't count. If your total disposals in the year are €305 or less, they are exempt. Losses only offset gains in the same year. Rate: <span id="rateTxt"></span>. Check the figures before filing.</p>
+  </section>
+
+  <!-- SETTINGS -->
+  <section id="tab-setup" class="hidden">
+    <div class="card"><h2>My wallets</h2>
+      <p class="hint">Public addresses only, never your recovery phrase. In Trust Wallet: tap a coin → Receive → copy. Your Ethereum, Base and BNB Chain address is usually the same 0x… address: add it once per chain.</p>
+      <div class="grid1">
+        <select id="wChain"></select>
+        <input id="wAddr" placeholder="Public address" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <input id="wLabel" placeholder="Label (optional)">
+        <button class="btn" id="wAdd">Add wallet</button>
+      </div>
+      <div id="wList" style="margin-top:12px"></div>
+    </div>
+
+    <div class="card"><h2>Data</h2>
+      <p class="hint">Your data is stored only on this device, inside this app. On iPhone, the Home Screen app keeps its own data, separate from Safari, so import it from inside the installed app.</p>
+      <div class="grid1">
+        <button class="btn" id="impDb">Import desktop database (cryptotax.db)</button>
+        <button class="btn ghost" id="expJson">Export backup (.json)</button>
+        <button class="btn ghost" id="impJson">Restore backup (.json)</button>
+        <button class="btn danger" id="wipe">Erase all data on this device</button>
+      </div>
+      <input type="file" id="fileDb" class="hidden">
+      <input type="file" id="fileJson" class="hidden">
+      <div id="dataMsg" class="small muted" style="margin-top:8px"></div>
+    </div>
+
+    <div class="card"><h2>Settings</h2>
+      <div class="grid1">
+        <label>CoinGecko demo API key (optional, faster prices)<input id="sCg" autocapitalize="off"></label>
+        <label>Etherscan API key (optional; Base and BNB need a paid plan)<input id="sEth" autocapitalize="off"></label>
+        <label>Flat tax rate % (31.4 in 2026)<input id="sRate" inputmode="decimal"></label>
+        <label>Exemption threshold € (yearly disposals)<input id="sThr" inputmode="decimal"></label>
+        <label>Cost of coins received in a swap
+          <select id="sBasis">
+            <option value="market">Market value on the day (shows gain/loss per swap)</option>
+            <option value="carry">Carry over the cost of what I gave</option>
+          </select></label>
+        <button class="btn" id="sSave">Save settings</button>
+        <span id="sMsg" class="muted small"></span>
+      </div>
+    </div>
+
+    <div class="card"><h2>Assets &amp; price sources</h2>
+      <p class="muted small">Each symbol is priced with its CoinGecko id (from the coin's URL on coingecko.com). Tick Ignore for spam tokens.</p>
+      <div class="row gap"><input id="aSym" placeholder="Symbol" style="width:30%"><input id="aId" placeholder="coingecko id" style="flex:1"><button class="btn small" id="aAdd">Save</button></div>
+      <div id="aList" style="margin-top:10px"></div>
+    </div>
+    <p class="muted small center" id="version"></p>
+  </section>
+</main>
+
+<nav class="tabbar" id="nav">
+  <button data-tab="portfolio" class="on"><span>◎</span>Portfolio</button>
+  <button data-tab="txs"><span>≡</span>Transactions</button>
+  <button data-tab="tax"><span>€</span>Tax</button>
+  <button data-tab="setup"><span>⚙</span>Settings</button>
+</nav>
+
+<dialog id="syncDlg">
+  <div class="row between"><h2>Sync</h2><button class="btn small ghost" id="syncClose">Close</button></div>
+  <div id="log"></div>
+</dialog>
+
+<dialog id="txDlg">
+  <h2 id="dlgTitle">Edit transaction</h2>
+  <div class="grid2">
+    <label class="span2">Type<select id="dType"></select></label>
+    <label class="span2">Date &amp; time<input id="dDate" type="datetime-local"></label>
+    <label>Chain<select id="dChain"></select></label>
+    <label>Tx hash<input id="dHash" autocapitalize="off"></label>
+    <label>Received amount<input id="dInAmt" inputmode="decimal"></label>
+    <label>Received asset<input id="dInAsset" placeholder="BTC" autocapitalize="characters"></label>
+    <label>Sent amount<input id="dOutAmt" inputmode="decimal"></label>
+    <label>Sent asset<input id="dOutAsset" placeholder="USDC" autocapitalize="characters"></label>
+    <label>Network fee<input id="dFeeAmt" inputmode="decimal"></label>
+    <label>Fee asset<input id="dFeeAsset" placeholder="ETH" autocapitalize="characters"></label>
+    <label id="lFiat"><span>€ amount</span><input id="dFiat" inputmode="decimal"></label>
+    <label id="lFiatFee"><span>Sale fees in €</span><input id="dFiatFee" inputmode="decimal"></label>
+  </div>
+  <p class="hint" id="dHelp"></p>
+  <label>Notes<textarea id="dNotes" rows="2"></textarea></label>
+  <label class="check" style="margin:10px 0"><input type="checkbox" id="dIgnored"> Ignore (spam / not mine / duplicate)</label>
+  <div class="row gap end">
+    <button class="btn danger hidden" id="dDelete">Delete</button>
+    <button class="btn ghost" id="dCancel">Cancel</button>
+    <button class="btn" id="dSave">Save</button>
+  </div>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
