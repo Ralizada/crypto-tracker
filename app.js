@@ -1,7 +1,7 @@
 'use strict';
 /* Crypto Tracker PWA — runs entirely in the browser. Data lives in this device's storage only. */
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const STORE_KEY = 'ctt.pwa.v1';
 
 // ---------------------------------------------------------------- config
@@ -129,6 +129,53 @@ function log(msg) {
   const el = $('#log'); if (el) { el.textContent = LOG.join('\n'); el.scrollTop = 1e9; }
 }
 
+// ---------------------------------------------------------------- automatic clean-up and classification
+const isFakeSymbol = s => !!s && /[^\x20-\x7E]/.test(s);   // real tickers are plain ASCII
+function autoIgnoreFakes() {
+  let n = 0;
+  for (const t of DB.txs) {
+    if (t.ignored) continue;
+    const fakeSym = isFakeSymbol(t.in_asset) || isFakeSymbol(t.out_asset);
+    const fakeTx = t.hash && FAKE_ONLY.has(t.chain + '|' + t.hash.toLowerCase());
+    if (fakeSym || fakeTx) {
+      t.ignored = 1; t.notes = ('Fake token (address poisoning), ignored automatically. ' + (t.notes || '')).trim(); touch(t); n++;
+    }
+  }
+  return n;
+}
+// Cross-chain swap (e.g. Trust Wallet "USDC to ZEC"): crypto leaves on one chain and another crypto arrives on a
+// different chain shortly after, for about the same value. Both sides become one swap (not taxable in France).
+function autoPairSwaps() {
+  const open = t => !t.ignored && !t.reviewed && !t.pair;
+  const sends = DB.txs.filter(t => open(t) && t.type === 'send' && t.out_asset && t.out_amount);
+  const recvs = DB.txs.filter(t => open(t) && t.type === 'receive' && t.in_asset && t.in_amount);
+  const val = (s, a, ts) => { const p = priceOn(s, dayOf(ts), 3); return p != null ? p * a : null; };
+  const cands = [];
+  for (const o of sends) for (const i of recvs) {
+    if (o.chain === i.chain || o.out_asset === i.in_asset) continue;
+    const dt = i.ts - o.ts;
+    if (dt < -600 || dt > 3 * 3600) continue;
+    const vo = val(o.out_asset, o.out_amount, o.ts), vi = val(i.in_asset, i.in_amount, i.ts);
+    if (vo != null && vi != null) { const r = vi / vo; if (r < 0.8 || r > 1.2) continue; }
+    else if (dt > 3600) continue;
+    cands.push([Math.abs(dt), o, i]);
+  }
+  cands.sort((a, b) => a[0] - b[0]);
+  let n = 0;
+  for (const [, o, i] of cands) {
+    if (o.pair || i.pair) continue;
+    const pair = 'p' + o.id;
+    const note = `Cross-chain swap ${o.out_asset} → ${i.in_asset} (paired automatically; edit if wrong)`;
+    for (const t of [o, i]) { t.type = 'swap'; t.pair = pair; t.notes = (note + ' ' + (t.notes || '')).trim(); touch(t); }
+    n++;
+  }
+  return n;
+}
+function autoClean() {
+  const a = autoIgnoreFakes(), b = autoPairSwaps(), c = dedupeTxs();
+  return { fakes: a, swaps: b, dupes: c };
+}
+
 // ---------------------------------------------------------------- address checks
 function addrProblem(chain, a) {
   const kind = (CHAINS[chain] || {}).kind;
@@ -162,12 +209,38 @@ async function evmCall(chainKey, params) {
   throw new Error(errors.join('; '));
 }
 
+async function blockscoutV2Tokens(apiBase, address) {
+  const out = []; let params = '';
+  for (let page = 0; page < 20; page++) {
+    const d = await getJSON(`${apiBase}/v2/addresses/${address}/token-transfers?type=ERC-20${params}`);
+    for (const it of d.items || []) {
+      const tok = it.token || {}, tot = it.total || {};
+      out.push({ hash: it.transaction_hash || it.tx_hash, timeStamp: String(Math.floor(Date.parse(it.timestamp) / 1000)),
+        from: (it.from || {}).hash, to: (it.to || {}).hash, value: tot.value || '0', tokenDecimal: String(tot.decimals ?? tok.decimals ?? 18),
+        tokenSymbol: tok.symbol || '?', tokenName: tok.name || '', contractAddress: tok.address_hash || tok.address || '' });
+    }
+    if (!d.next_page_params) break;
+    params = '&' + new URLSearchParams(d.next_page_params).toString();
+    await sleep(300);
+  }
+  return out;
+}
+const FAKE_ONLY = new Set();   // chain|hash of transactions that only moved fake tokens (found during sync)
 async function fetchEVM(w) {
   const chain = w.chain, cfg = CHAINS[chain], me = w.address.toLowerCase(), mine = ownAddresses(), native = cfg.native;
   const official = OFFICIAL_TOKENS[chain] || {};
   const base = { module: 'account', address: w.address, sort: 'asc', startblock: 0, endblock: 99999999 };
   const normal = await evmCall(chain, { ...base, action: 'txlist' }); await sleep(400);
   const tokens = await evmCall(chain, { ...base, action: 'tokentx' }); await sleep(400);
+  if (cfg.blockscout) {   // second source: the explorer's own API sometimes has transfers the legacy API misses
+    try {
+      const extra = await blockscoutV2Tokens(cfg.blockscout, w.address);
+      const k = t => [t.hash, t.from, t.to, t.value, t.contractAddress].map(v => String(v || '').toLowerCase()).join('|');
+      const have = new Set(tokens.map(k)); let n = 0;
+      for (const t of extra) if (!have.has(k(t))) { tokens.push(t); have.add(k(t)); n++; }
+      if (n) log(`  +${n} token transfer(s) found only in the explorer's newer API`);
+    } catch (e) { log(`  (explorer v2 API unavailable: ${e.message})`); }
+  }
   let internal = [];
   try { internal = await evmCall(chain, { ...base, action: 'txlistinternal' }); }
   catch (e) { log(`  (internal transactions unavailable: ${e.message})`); }
@@ -193,15 +266,20 @@ async function fetchEVM(w) {
     const frm = (t.from || '').toLowerCase(), to = (t.to || '').toLowerCase();
     if (to === me) add(x.ins, native, val); else if (frm === me) add(x.outs, native, val);
   }
+  const sentByMe = new Set(normal.filter(t => (t.from || '').toLowerCase() === me).map(t => (t.hash || '').toLowerCase()));
   for (const t of tokens) {
     const x = g(t.hash, t.timeStamp);
-    const sym = (t.tokenSymbol || '?').trim().toUpperCase().slice(0, 20);
+    const rawSym = (t.tokenSymbol || '?').trim(), sym = rawSym.toUpperCase().slice(0, 20);
     const contract = (t.contractAddress || '').toLowerCase();
-    if (official[sym] && contract && contract !== official[sym]) { x.fake++; continue; } // fake look-alike token
+    const frm = (t.from || '').toLowerCase(), to = (t.to || '').toLowerCase();
+    const isOfficial = !!official[sym] && contract === official[sym];
+    // Fakes (address poisoning): a symbol with look-alike letters (e.g. Cyrillic "С" in USDС), a known symbol from the
+    // wrong contract, or an unknown token "leaving" your wallet in a transaction you never sent.
+    if (isFakeSymbol(rawSym) || (official[sym] && contract && !isOfficial) ||
+        (frm === me && !sentByMe.has((t.hash || '').toLowerCase()) && !isOfficial && !(sym in DB.assets))) { x.fake++; continue; }
     const dec = parseInt(t.tokenDecimal || '18', 10);
     const a = Number(BigInt(t.value || 0)) / 10 ** dec;
     if (!a) continue; // zero-value transfers = address poisoning noise
-    const frm = (t.from || '').toLowerCase(), to = (t.to || '').toLowerCase();
     const known = sym in DB.assets;
     if (!known && (SPAM_PAT.test(t.tokenName || '') || SPAM_PAT.test(sym))) x.spam = true;
     if (to === me) { add(x.ins, sym, a); x.cp.add(frm); if (!known) x.unknownIn = true; }
@@ -211,7 +289,7 @@ async function fetchEVM(w) {
   const rows = [];
   for (const [h, x] of Object.entries(groups)) {
     const ins = x.ins, outs = x.outs, hasIn = Object.keys(ins).length, hasOut = Object.keys(outs).length;
-    if (!hasIn && !hasOut && !x.fee) continue; // nothing of mine moved (spam/poisoning)
+    if (!hasIn && !hasOut && !x.fee) { if (x.fake) FAKE_ONLY.add(chain + '|' + h.toLowerCase()); continue; } // nothing of mine moved (spam/poisoning)
     const others = new Set([...x.cp].filter(a => a !== me));
     const toOwn = others.size > 0 && [...others].every(a => mine.has(a));
     let type;
@@ -382,7 +460,9 @@ async function runSync() {
       try { const rows = await f(w); log(`  ${mergeRows(rows)} new transaction(s)`); saveDB(); }
       catch (e) { log(`  ERROR: ${e.message}`); }
     }
-    const d = dedupeTxs(); if (d) log(`Removed ${d} duplicate transaction(s).`);
+    const ac = autoClean();
+    if (ac.dupes) log(`Removed ${ac.dupes} duplicate transaction(s).`);
+    if (ac.fakes) log(`Ignored ${ac.fakes} fake-token transaction(s) (address poisoning).`);
     log('Downloading EUR price history (one request per coin)…');
     const needed = new Map();
     for (const t of DB.txs) if (!t.ignored) for (const s of [t.in_asset, t.out_asset, t.fee_asset]) {
@@ -400,6 +480,7 @@ async function runSync() {
       try { const p = await fetchDayPrice(cid, d); log(`  ${cid} ${d}: ${p != null ? fmt(p, 4) + ' €' : 'not found'}`); }
       catch (e) { log(`  ${cid} ${d}: ${e.message} (add it manually in the Tax tab if needed)`); }
     }
+    const sw = autoPairSwaps(); if (sw) { log(`Paired ${sw} cross-chain swap(s) automatically.`); saveDB(false); }
     log('Current prices…');
     try { await refreshCurrent(true); } catch (e) { log('  ' + e.message); }
     DB.lastSync = Date.now(); saveDB(false);
@@ -419,7 +500,7 @@ async function runSync() {
 function replay() {
   const marketBasis = DB.settings.swap_basis !== 'carry';
   const txs = DB.txs.filter(t => !t.ignored).sort((a, b) => a.ts - b.ts || a.id - b.id);
-  const hold = {}, cost = {}, realized = {}, fees = {}, lastTx = {}, warnings = [], cessions = [];
+  const hold = {}, cost = {}, realized = {}, fees = {}, lastTx = {}, warnings = [], cessions = [], carry = {};
   let pta = 0, invested = 0, cashOut = 0, unclassifiedIn = 0, lastAny = null;
   const add = (o, k, v) => { o[k] = (o[k] || 0) + v; };
   const up = s => s ? s.toUpperCase() : null;
@@ -488,6 +569,11 @@ function replay() {
       }
       case 'swap': {
         let v = null;
+        if (t.pair && outS && !inS) { carry[t.pair] = rcOut; if (marketBasis) { const po = priceOn(outS, d, 3); if (po != null) add(realized, outS, po * t.out_amount - rcOut); } break; }
+        if (t.pair && inS && !outS) {
+          const pi = priceOn(inS, d, 3);
+          costIn = marketBasis && pi != null ? pi * t.in_amount : (carry[t.pair] ?? (pi != null ? pi * t.in_amount : 0)); break;
+        }
         if (marketBasis) {
           const pi = priceOn(inS, d, 3), po = priceOn(outS, d, 3);
           if (pi != null && t.in_amount) v = pi * t.in_amount; else if (po != null && t.out_amount) v = po * t.out_amount;
@@ -730,7 +816,7 @@ function saveTx() {
     fee_amount: num($('#dFeeAmt').value), fee_asset: up($('#dFeeAsset').value) };
   if (isNaN(full.ts)) return alert('Please enter a date.');
   if (!editing) DB.txs.push(touch({ ...full, id: bumpId(newId()), uid: 'manual:' + Date.now() + Math.random(), source: 'manual', wallet_id: null, counterparty: '' }));
-  else touch(Object.assign(editing, editing.source === 'manual' ? full : common));
+  else { if (editing.pair && common.type !== 'swap') delete editing.pair; touch(Object.assign(editing, editing.source === 'manual' ? full : common)); }
   saveDB(); $('#txDlg').close(); render();
 }
 
@@ -1083,7 +1169,7 @@ function init() {
 
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
-  const removed = dedupeTxs(); if (removed) { saveDB(); console.log('removed duplicates', removed); }
+  const ac = autoClean(); if (ac.fakes + ac.swaps + ac.dupes) saveDB();
   show(DB.txs.length || DB.wallets.length || cloudConfigured() ? 'portfolio' : 'setup');
   // pull changes from other devices when the app opens or comes back to the foreground
   if (cloudConfigured()) cloudSync(false).catch(() => {});
