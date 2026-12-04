@@ -1,7 +1,7 @@
 'use strict';
 /* Crypto Tracker PWA — runs entirely in the browser. Data lives in this device's storage only. */
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 const STORE_KEY = 'ctt.pwa.v1';
 
 // ---------------------------------------------------------------- config
@@ -171,9 +171,29 @@ function autoPairSwaps() {
   }
   return n;
 }
+// A transaction you typed in by hand that the blockchain sync later found too: keep the blockchain row
+// (exact amounts, fees) but carry over your classification, euro amounts and notes; drop the hand-typed copy.
+function mergeManualIntoChain() {
+  const total = t => (t.out_amount || 0) + (t.fee_asset && t.fee_asset === t.out_asset ? (t.fee_amount || 0) : 0);
+  const sameDir = (a, b) => (a.in_asset || '').toUpperCase() === (b.in_asset || '').toUpperCase() && (a.out_asset || '').toUpperCase() === (b.out_asset || '').toUpperCase();
+  const close = (a, b) => { const x = a.out_amount ? total(a) : a.in_amount || 0, y = b.out_amount ? total(b) : b.in_amount || 0; return x > 0 && Math.abs(x - y) <= x * 0.005; };
+  const chainRows = DB.txs.filter(t => t.source !== 'manual' && t.hash);
+  let n = 0;
+  for (const m of DB.txs.filter(t => t.source === 'manual' && !t.ignored && t.chain !== 'manual')) {
+    const c = m.hash ? chainRows.find(t => t.chain === m.chain && t.hash.toLowerCase() === m.hash.trim().toLowerCase() && sameDir(t, m))
+                     : chainRows.find(t => t.chain === m.chain && !t.reviewed && sameDir(t, m) && Math.abs(t.ts - m.ts) < 3 * 3600 && close(t, m));
+    if (!c) continue;
+    if (c.ignored) { c.ignored = 0; c.notes = (c.notes || '').replace(/Fake token[^.]*\.\s*/, ''); }  // the real row wins over the copy
+    c.type = m.type; if (m.eur_fiat != null) c.eur_fiat = m.eur_fiat; if (m.eur_fee != null) c.eur_fee = m.eur_fee;
+    if (m.pair) c.pair = m.pair;
+    c.notes = [m.notes, 'Merged with your manual entry.', c.notes].filter(Boolean).join(' ').trim(); c.reviewed = 1; touch(c);
+    tomb('tx:' + m.uid); DB.txs = DB.txs.filter(x => x !== m); n++;
+  }
+  return n;
+}
 function autoClean() {
-  const a = autoIgnoreFakes(), b = autoPairSwaps(), c = dedupeTxs();
-  return { fakes: a, swaps: b, dupes: c };
+  const a = autoIgnoreFakes(), m = mergeManualIntoChain(), c = dedupeTxs(), b = autoPairSwaps();
+  return { fakes: a, swaps: b, dupes: c + m };
 }
 
 // ---------------------------------------------------------------- address checks
@@ -1060,7 +1080,7 @@ async function cloudSync(quiet = false) {
         const env = JSON.parse(new TextDecoder().decode(b64d(remote.content)));
         const rdb = await decryptDB(env);         // throws on wrong passphrase → never overwrite
         salt = env.salt; sha = remote.sha;
-        DB = mergeDB(DB, rdb); dedupeTxs(); saveDB(false);
+        DB = mergeDB(DB, rdb); mergeManualIntoChain(); dedupeTxs(); saveDB(false);
       }
       try {
         const res = await gh('PUT', await encryptDB(DB, salt), sha);
@@ -1108,7 +1128,36 @@ async function forceUpdate() {
 }
 
 // ---------------------------------------------------------------- compare with real on-chain balances
+const RPC = { ethereum: 'https://ethereum-rpc.publicnode.com', base: 'https://mainnet.base.org', bsc: 'https://bsc-dataseed.binance.org/' };
+const TOKEN_DECIMALS = { USDC: 6, USDT: 6, DAI: 18, WETH: 18, EURC: 6, CBBTC: 8, USDBC: 6 };
+async function rpc(url, method, params) {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+  const j = await r.json(); if (j.error) throw new Error(j.error.message || 'RPC error'); return j.result;
+}
+async function rpcBalances(w) {
+  const url = RPC[w.chain]; if (!url) return null;
+  const out = {}, cfg = CHAINS[w.chain];
+  out[cfg.native] = Number(BigInt(await rpc(url, 'eth_getBalance', [w.address, 'latest']))) / 1e18;
+  for (const [sym, contract] of Object.entries(OFFICIAL_TOKENS[w.chain] || {})) {
+    const data = '0x70a08231' + w.address.toLowerCase().replace('0x', '').padStart(64, '0');
+    const v = Number(BigInt(await rpc(url, 'eth_call', [{ to: contract, data }, 'latest']) || '0x0')) / 10 ** (TOKEN_DECIMALS[sym] ?? 18);
+    if (v) out[sym] = v;
+  }
+  return out;
+}
 async function chainBalances(w) {
+  const cfg = CHAINS[w.chain] || {}, out = {};
+  if (cfg.kind === 'evm') {   // the chain itself (public node) is the most reliable; explorer only for other tokens
+    let viaRpc = null;
+    try { viaRpc = await rpcBalances(w); } catch (e) { console.warn('rpc', e); }
+    if (viaRpc) {
+      if (cfg.blockscout) { try { const ex = await explorerBalances(w); for (const [s, v] of Object.entries(ex)) if (!(s in viaRpc) && !(OFFICIAL_TOKENS[w.chain] || {})[s] && s !== cfg.native) viaRpc[s] = v; } catch (e) {} }
+      return viaRpc;
+    }
+  }
+  return explorerBalances(w);
+}
+async function explorerBalances(w) {
   const cfg = CHAINS[w.chain] || {}, out = {};
   if (cfg.kind === 'evm' && cfg.blockscout) {
     const a = await getJSON(`${cfg.blockscout}/v2/addresses/${w.address}`);
