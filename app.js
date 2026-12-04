@@ -1,7 +1,7 @@
 'use strict';
 /* Crypto Tracker PWA — runs entirely in the browser. Data lives in this device's storage only. */
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.3.1';
 const STORE_KEY = 'ctt.pwa.v1';
 
 // ---------------------------------------------------------------- config
@@ -1097,6 +1097,15 @@ async function cloudConnect() {
   renderSetup();
 }
 
+async function forceUpdate() {
+  $('#updBtn').textContent = 'Updating…';
+  try {
+    if (navigator.serviceWorker) for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
+    if (window.caches) for (const k of await caches.keys()) await caches.delete(k);
+  } catch (e) { console.error(e); }
+  location.replace(location.pathname + '?v=' + Date.now());   // your data is kept: only the app files are refreshed
+}
+
 // ---------------------------------------------------------------- navigation & wiring
 let TAB = 'portfolio';
 const TITLES = { portfolio: 'Portfolio', txs: 'Transactions', tax: 'Tax report', setup: 'Settings' };
@@ -1168,7 +1177,16 @@ function init() {
   $('#wipe').onclick = () => { if (confirm('Erase ALL data stored by this app on this device? This also disconnects sync on this device (your synced copy on GitHub is kept).')) { cloudDisconnect(); DB = freshDB(); saveDB(false); render(); } };
 
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+      reg.update().catch(() => {});
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
+    }).catch(() => {});
+    // a new version took over: reload once so the new code runs
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (!reloaded && !syncing) { reloaded = true; location.reload(); } });
+  }
+  $('#updBtn').onclick = forceUpdate;
   const ac = autoClean(); if (ac.fakes + ac.swaps + ac.dupes) saveDB();
   show(DB.txs.length || DB.wallets.length || cloudConfigured() ? 'portfolio' : 'setup');
   // pull changes from other devices when the app opens or comes back to the foreground
