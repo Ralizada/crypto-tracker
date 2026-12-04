@@ -1,7 +1,7 @@
 'use strict';
 /* Crypto Tracker PWA — runs entirely in the browser. Data lives in this device's storage only. */
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const STORE_KEY = 'ctt.pwa.v1';
 
 // ---------------------------------------------------------------- config
@@ -129,6 +129,15 @@ function log(msg) {
   const el = $('#log'); if (el) { el.textContent = LOG.join('\n'); el.scrollTop = 1e9; }
 }
 
+// ---------------------------------------------------------------- address checks
+function addrProblem(chain, a) {
+  const kind = (CHAINS[chain] || {}).kind;
+  if (kind === 'evm' && !/^0x[0-9a-fA-F]{40}$/.test(a)) return `"${a}" is not a valid ${CHAINS[chain].name} address (0x + 40 characters).`;
+  if (kind === 'btc' && !/^(bc1[02-9ac-hj-np-z]{11,87}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$/i.test(a)) return `"${a}" is not a Bitcoin address (it should start with bc1, 1 or 3).`;
+  if (kind === 'zec' && !/^(t1|t3)[1-9A-HJ-NP-Za-km-z]{33}$|^(zs1|u1)[0-9a-z]{20,}$/.test(a)) return `"${a}" is not a Zcash address (it should start with t1, t3, zs1 or u1).`;
+  return null;
+}
+
 // ---------------------------------------------------------------- fetchers
 const ownAddresses = () => new Set(DB.wallets.map(w => w.address.toLowerCase()));
 
@@ -145,6 +154,7 @@ async function evmCall(chainKey, params) {
       if (Array.isArray(d.result)) return d.result;
       const msg = `${d.message || ''} ${typeof d.result === 'string' ? d.result : ''}`;
       if (/No transactions found|No records found/i.test(msg)) return [];
+      if (/Free API access is not supported/i.test(msg)) { errors.push(`the free Etherscan plan doesn't cover ${cfg.name}; add these transactions by hand (+ Add manually)`); continue; }
       errors.push(`${name}: ${msg.trim()}`);
     } catch (e) { errors.push(`${name}: ${e.message}`); }
     await sleep(400);
@@ -277,13 +287,29 @@ async function fetchZEC(w) {
 }
 const FETCHERS = { evm: fetchEVM, btc: fetchBTC, zec: fetchZEC };
 
+// Same blockchain transaction seen from the same side = duplicate, whatever wallet id it was stored under.
+// (A transfer between two of your own wallets gives one 'out' row and one 'in' row, which stay separate.)
+const txKey = t => !t.hash || t.source === 'manual' ? null :
+  `${t.chain}|${t.hash.toLowerCase()}|${t.in_asset ? 'I' + t.in_asset.toUpperCase() : ''}${t.out_asset ? 'O' + t.out_asset.toUpperCase() : ''}`;
+// Removes duplicates, keeping the copy you edited (classified, € amount entered…). Deletions sync to other devices.
+function dedupeTxs() {
+  const score = t => (t.eur_fiat != null ? 8 : 0) + (t.reviewed ? 4 : 0) + (!['receive', 'send'].includes(t.type) ? 2 : 0) + (t.notes ? 1 : 0);
+  const best = new Map();
+  for (const t of DB.txs) {
+    const k = txKey(t); if (!k) continue;
+    const o = best.get(k);
+    if (!o || score(t) > score(o) || (score(t) === score(o) && t.id < o.id)) best.set(k, t);
+  }
+  const before = DB.txs.length;
+  DB.txs = DB.txs.filter(t => { const k = txKey(t); if (!k || best.get(k) === t) return true; tomb('tx:' + t.uid); return false; });
+  return before - DB.txs.length;
+}
 function mergeRows(rows) {
-  const addrOf = id => ((DB.wallets.find(w => w.id === id) || {}).address || '').toLowerCase();
-  const k = t => `${t.chain}|${(t.hash || '').toLowerCase()}|${t.chain === 'bitcoin' ? '' : addrOf(t.wallet_id)}`;
-  const have = new Set(DB.txs.map(t => t.uid)), haveK = new Set(DB.txs.filter(t => t.hash).map(k));
+  const k = txKey;
+  const have = new Set(DB.txs.map(t => t.uid)), haveK = new Set(DB.txs.map(k).filter(Boolean));
   let added = 0;
   for (const r of rows) {
-    if (have.has(r.uid) || haveK.has(k(r)) || (DB.deleted || {})['tx:' + r.uid]) continue;
+    if (have.has(r.uid) || (k(r) && haveK.has(k(r))) || (DB.deleted || {})['tx:' + r.uid]) continue;
     DB.txs.push(touch({ eur_fiat: null, eur_fee: null, reviewed: 0, ...r, id: bumpId(newId()) })); have.add(r.uid); haveK.add(k(r)); added++;
   }
   return added;
@@ -351,9 +377,12 @@ async function runSync() {
       const cfg = CHAINS[w.chain] || {}, f = FETCHERS[cfg.kind];
       if (!f) continue;
       log(`Fetching ${cfg.name} ${w.address.slice(0, 10)}…`);
+      const bad = addrProblem(w.chain, w.address);
+      if (bad) { log('  SKIPPED: ' + bad + ' Remove it in Settings.'); continue; }
       try { const rows = await f(w); log(`  ${mergeRows(rows)} new transaction(s)`); saveDB(); }
       catch (e) { log(`  ERROR: ${e.message}`); }
     }
+    const d = dedupeTxs(); if (d) log(`Removed ${d} duplicate transaction(s).`);
     log('Downloading EUR price history (one request per coin)…');
     const needed = new Map();
     for (const t of DB.txs) if (!t.ignored) for (const s of [t.in_asset, t.out_asset, t.fee_asset]) {
@@ -472,7 +501,15 @@ function replay() {
     else put(inS, t.in_amount, costIn);
     if (t.type === 'buy' && !t.eur_fiat) { /* already warned */ }
   }
-  for (const [S, a] of Object.entries(hold)) if (a < -1e-9) warnings.push(`Negative balance for ${S} (${a.toFixed(8)}): some history is missing (another wallet or exchange?)`);
+  const byChain = {};
+  for (const t of txs) {
+    const mv = (s, q) => { if (s && q) { const k = s.toUpperCase() + '|' + t.chain; byChain[k] = (byChain[k] || 0) + q; } };
+    mv(t.in_asset, t.in_amount); mv(t.out_asset, -(t.out_amount || 0)); mv(t.fee_asset, -(t.fee_amount || 0));
+  }
+  for (const [S, a] of Object.entries(hold)) if (a < -1e-9) {
+    const where = Object.entries(byChain).filter(([k, v]) => k.startsWith(S + '|') && v < -1e-9).map(([k, v]) => `${(CHAINS[k.split('|')[1]] || {}).name || k.split('|')[1]} ${fmt(v, 4)}`);
+    warnings.push(`Negative balance for ${S} (${fmt(a, 4)})${where.length ? ' on ' + where.join(', ') : ''}: more went out than came in, so some history is missing (a purchase or transfer not recorded, or a wallet not added).`);
+  }
   if (unclassifiedIn) warnings.push(`${unclassifiedIn} incoming transfer(s) still "to classify" are counted at €0 cost, which inflates the PnL. Classify them in Transactions.`);
 
   for (const k of Object.keys(hold)) if (Math.abs(hold[k]) < 1e-12) delete hold[k];
@@ -901,16 +938,11 @@ function mergeDB(L, R) {
   };
   out.txs = mergeList(L.txs, R.txs, t => t.uid, t => 'tx:' + t.uid);
   out.wallets = mergeList(L.wallets, R.wallets, w => w.chain + '|' + w.address.toLowerCase(), w => 'w:' + w.chain + '|' + w.address.toLowerCase());
-  // the same tx fetched on two devices before they synced: keep one
-  const seen = new Map(), addr = {}; out.wallets.forEach(w => addr[w.id] = w.address.toLowerCase());
-  for (const w of R.wallets || []) addr[w.id] ||= w.address.toLowerCase();
-  out.txs = out.txs.filter(t => {
-    if (!t.hash || t.source === 'manual') return true;
-    const k = `${t.chain}|${t.hash.toLowerCase()}|${t.chain === 'bitcoin' ? '' : addr[t.wallet_id] || t.wallet_id}`;
-    const o = seen.get(k); if (!o) { seen.set(k, t); return true; }
-    if ((t.u || 0) > (o.u || 0)) { Object.assign(o, t); }
-    return false;
-  });
+  // the same wallet stored under different ids on two devices: point everything at the kept one
+  const keep = {}; out.wallets.forEach(w => keep[w.chain + '|' + w.address.toLowerCase()] = w.id);
+  const remap = {};
+  for (const w of [...(L.wallets || []), ...(R.wallets || [])]) { const id = keep[w.chain + '|' + w.address.toLowerCase()]; if (id != null && id !== w.id) remap[w.id] = id; }
+  out.txs.forEach(t => { if (remap[t.wallet_id] != null) t.wallet_id = remap[t.wallet_id]; });
   const ids = new Set();
   for (const t of out.txs) { if (ids.has(t.id)) t.id = newId() + ids.size; ids.add(t.id); }
   out.assets = { ...(R.assets || {}) };
@@ -941,7 +973,7 @@ async function cloudSync(quiet = false) {
         const env = JSON.parse(new TextDecoder().decode(b64d(remote.content)));
         const rdb = await decryptDB(env);         // throws on wrong passphrase → never overwrite
         salt = env.salt; sha = remote.sha;
-        DB = mergeDB(DB, rdb); saveDB(false);
+        DB = mergeDB(DB, rdb); dedupeTxs(); saveDB(false);
       }
       try {
         const res = await gh('PUT', await encryptDB(DB, salt), sha);
@@ -1026,7 +1058,8 @@ function init() {
   $('#wAdd').onclick = () => {
     const chain = $('#wChain').value; let addr = $('#wAddr').value.trim();
     if (!addr) return alert('Paste a public address.');
-    if (CHAINS[chain].kind === 'evm') { if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) return alert('An EVM address looks like 0x followed by 40 characters.'); addr = addr.toLowerCase(); }
+    const bad = addrProblem(chain, addr); if (bad) return alert(bad);
+    if (CHAINS[chain].kind === 'evm') addr = addr.toLowerCase();
     if (DB.wallets.some(w => w.chain === chain && w.address.toLowerCase() === addr.toLowerCase())) return alert('Already added.');
     const wid = Math.max(DB.nextWalletId || 1, Date.now()); DB.nextWalletId = wid + 1;
     DB.wallets.push(touch({ id: wid, chain, address: addr, label: $('#wLabel').value.trim() || CHAINS[chain].name }));
@@ -1050,6 +1083,7 @@ function init() {
 
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  const removed = dedupeTxs(); if (removed) { saveDB(); console.log('removed duplicates', removed); }
   show(DB.txs.length || DB.wallets.length || cloudConfigured() ? 'portfolio' : 'setup');
   // pull changes from other devices when the app opens or comes back to the foreground
   if (cloudConfigured()) cloudSync(false).catch(() => {});
