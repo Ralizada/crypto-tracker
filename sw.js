@@ -1,6 +1,6 @@
 // Service worker: keeps the app working offline. Blockchain and price requests always go to the network.
-const CACHE = 'crypto-tracker-v1.3.1';
-const SHELL = ['./', 'index.html', 'styles.css?v=1.3.1', 'app.js?v=1.3.1', 'manifest.webmanifest',
+const CACHE = 'crypto-tracker-v1.4.0';
+const SHELL = ['./', 'index.html', 'styles.css?v=1.4.0', 'app.js?v=1.4.0', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {

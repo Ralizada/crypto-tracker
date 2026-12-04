@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="styles.css?v=1.3.1">
+<link rel="stylesheet" href="styles.css?v=1.4.0">
 </head>
 <body>
 <header class="top">
@@ -43,6 +43,9 @@
     </div>
 
     <div class="kpis" id="pfKpis"></div>
+    <div class="card"><div class="row between"><h2 style="margin:0">Check against the blockchain</h2><button class="btn small" id="reconBtn">Check</button></div>
+      <p class="muted small" style="margin:6px 0 0">Reads your real balances from each blockchain and compares them with the app, chain by chain.</p>
+      <div id="recon"></div></div>
 
     <h2 class="section-title">Assets</h2>
     <div id="assetList"></div>
@@ -54,6 +57,7 @@
   <section id="tab-txs" class="hidden">
     <div class="row wrap gap">
       <select id="fType"><option value="">All types</option></select>
+      <select id="fChain"><option value="">All chains</option></select>
       <label class="check"><input type="checkbox" id="fTodo"> Needs attention</label>
       <label class="check"><input type="checkbox" id="fIgnored"> Show ignored</label>
     </div>
@@ -196,6 +200,6 @@
   </div>
 </dialog>
 
-<script src="app.js?v=1.3.1"></script>
+<script src="app.js?v=1.4.0"></script>
 </body>
 </html>

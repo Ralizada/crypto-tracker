@@ -1,7 +1,7 @@
 'use strict';
 /* Crypto Tracker PWA — runs entirely in the browser. Data lives in this device's storage only. */
 
-const APP_VERSION = '1.3.1';
+const APP_VERSION = '1.4.0';
 const STORE_KEY = 'ctt.pwa.v1';
 
 // ---------------------------------------------------------------- config
@@ -354,6 +354,7 @@ async function fetchZEC(w) {
   const data = d.data || {}, info = data[addr] || Object.values(data)[0] || {};
   const txs = info.transactions || [];
   log(`  ${txs.length} Zcash transactions`);
+  if (!txs.length && DB.txs.some(t => t.chain === 'zcash')) log('  (Blockchair returned no history this time, probably temporary. Your saved Zcash transactions are kept.)');
   return txs.map(t => {
     const ts = Math.floor(Date.parse(t.time.replace(' ', 'T') + 'Z') / 1000), bc = +t.balance_change / 1e8;
     const row = { uid: `zcash:${t.hash}:${w.id}`, ts, chain: 'zcash', wallet_id: w.id, hash: t.hash, in_asset: null, in_amount: null,
@@ -765,9 +766,9 @@ function txWarnings(t) {
   return w;
 }
 function renderTxs() {
-  const ft = $('#fType').value, todo = $('#fTodo').checked, showIgn = $('#fIgnored').checked;
+  const ft = $('#fType').value, fc = $('#fChain').value, todo = $('#fTodo').checked, showIgn = $('#fIgnored').checked;
   const all = DB.txs.slice().sort((a, b) => b.ts - a.ts || b.id - a.id);
-  const rows = all.filter(t => (!ft || t.type === ft) && (showIgn || !t.ignored) && (!todo || txWarnings(t).length));
+  const rows = all.filter(t => (!ft || t.type === ft) && (!fc || t.chain === fc) && (showIgn || !t.ignored) && (!todo || txWarnings(t).length));
   $('#txEmpty').classList.toggle('hidden', all.length > 0);
   $('#txList').innerHTML = rows.map(t => {
     const sym = t.in_amount ? t.in_asset : t.out_asset, a = t.in_amount || t.out_amount, p = sym ? priceOn(sym, dayOf(t.ts), 3) : null;
@@ -1106,6 +1107,70 @@ async function forceUpdate() {
   location.replace(location.pathname + '?v=' + Date.now());   // your data is kept: only the app files are refreshed
 }
 
+// ---------------------------------------------------------------- compare with real on-chain balances
+async function chainBalances(w) {
+  const cfg = CHAINS[w.chain] || {}, out = {};
+  if (cfg.kind === 'evm' && cfg.blockscout) {
+    const a = await getJSON(`${cfg.blockscout}/v2/addresses/${w.address}`);
+    out[cfg.native] = Number(BigInt(a.coin_balance || '0')) / 1e18;
+    const tb = await getJSON(`${cfg.blockscout}/v2/addresses/${w.address}/token-balances`);
+    const official = OFFICIAL_TOKENS[w.chain] || {};
+    for (const it of Array.isArray(tb) ? tb : tb.items || []) {
+      const tok = it.token || {}, raw = (tok.symbol || '').trim(), sym = raw.toUpperCase(), c = (tok.address_hash || tok.address || '').toLowerCase();
+      if (isFakeSymbol(raw) || (official[sym] && c !== official[sym]) || (!official[sym] && !(sym in DB.assets))) continue;
+      const v = Number(BigInt(it.value || '0')) / 10 ** (parseInt(tok.decimals || '18', 10));
+      if (v) out[sym] = (out[sym] || 0) + v;
+    }
+  } else if (w.chain === 'bsc') {
+    const r = await fetch('https://bsc-dataseed.binance.org/', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getBalance', params: [w.address, 'latest'] }) });
+    const j = await r.json(); out.BNB = Number(BigInt(j.result)) / 1e18;
+  } else if (cfg.kind === 'btc') {
+    const a = await getJSON(`https://mempool.space/api/address/${w.address}`), c = a.chain_stats, m = a.mempool_stats;
+    out.BTC = (c.funded_txo_sum - c.spent_txo_sum + m.funded_txo_sum - m.spent_txo_sum) / 1e8;
+  } else if (cfg.kind === 'zec') {
+    const d = await getJSON(`https://api.blockchair.com/zcash/dashboards/address/${encodeURIComponent(w.address)}`);
+    const info = (d.data || {})[w.address] || Object.values(d.data || {})[0] || {};
+    out.ZEC = ((info.address || {}).balance || 0) / 1e8;
+  }
+  return out;
+}
+async function compareBalances() {
+  const el = $('#recon'), btn = $('#reconBtn');
+  btn.disabled = true; btn.textContent = 'Checking…'; el.innerHTML = '';
+  const live = {}, errors = [];
+  for (const w of DB.wallets) {
+    if (addrProblem(w.chain, w.address)) continue;
+    try { for (const [s, v] of Object.entries(await chainBalances(w))) live[w.chain + '|' + s] = (live[w.chain + '|' + s] || 0) + v; }
+    catch (e) { errors.push(`${(CHAINS[w.chain] || {}).name}: ${e.message}`); }
+  }
+  const app = {};
+  for (const t of DB.txs) {
+    if (t.ignored) continue;
+    const mv = (s, q) => { if (s && q) { const k = t.chain + '|' + s.toUpperCase(); app[k] = (app[k] || 0) + q; } };
+    mv(t.in_asset, t.in_amount); mv(t.out_asset, -(t.out_amount || 0)); mv(t.fee_asset, -(t.fee_amount || 0));
+  }
+  const checked = new Set(DB.wallets.map(w => w.chain));
+  const keys = [...new Set([...Object.keys(live), ...Object.keys(app)])].filter(k => checked.has(k.split('|')[0])).sort();
+  let liveValue = 0, rows = '';
+  for (const k of keys) {
+    const [chain, S] = k.split('|'), a = app[k] || 0, l = live[k];
+    if (Math.abs(a) < 1e-9 && !l) continue;
+    const p = curPrice(S);
+    if (l != null && p != null && !(DB.assets[S] || {}).ignored) liveValue += l * p;
+    const diff = l == null ? null : a - l, ok = diff != null && Math.abs(diff) <= Math.max(1e-6, Math.abs(l) * 0.002);
+    const tip = diff == null ? 'could not read' : ok ? 'OK' : diff > 0 ? 'app has MORE: a send, swap or fee is missing, or a duplicate is counted' : 'app has LESS: a purchase or incoming transfer is missing';
+    rows += `<tr><td>${esc((CHAINS[chain] || {}).name || chain)} · <b>${esc(S)}</b></td><td>${amt(a)}</td><td>${l == null ? '–' : amt(l)}</td>
+      <td class="${ok ? 'good' : 'bad'}">${diff == null ? '–' : ok ? '✓' : (diff > 0 ? '+' : '') + amt(diff)}${p != null && diff != null && !ok ? `<br><span class="small">${eur(diff * p)}</span>` : ''}</td></tr>
+      ${ok || diff == null ? '' : `<tr><td colspan="4" class="warn" style="text-align:left;white-space:normal">↳ ${tip}</td></tr>`}`;
+  }
+  el.innerHTML = `<div class="small" style="margin:8px 0">Value of your real on-chain balances: <b>${eur(liveValue)}</b> · in the app: <b>${eur(portfolio().value)}</b></div>
+    <div class="hscroll"><table><tr><th>Chain · asset</th><th>In app</th><th>On chain</th><th>Difference</th></tr>${rows}</table></div>
+    ${errors.map(e => `<div class="warn">⚠ ${esc(e)}</div>`).join('')}
+    <p class="muted small">Manual entries on "Other / manual" aren't compared. Tap a chain's transactions (filter in Transactions) to find the missing or extra one.</p>`;
+  btn.disabled = false; btn.textContent = 'Check again';
+}
+
 // ---------------------------------------------------------------- navigation & wiring
 let TAB = 'portfolio';
 const TITLES = { portfolio: 'Portfolio', txs: 'Transactions', tax: 'Tax report', setup: 'Settings' };
@@ -1134,7 +1199,8 @@ function init() {
   });
   $('#syncBtn').onclick = runSync;
   $('#syncClose').onclick = () => $('#syncDlg').close();
-  ['#fType', '#fTodo', '#fIgnored'].forEach(s => $(s).onchange = renderTxs);
+  $('#fChain').insertAdjacentHTML('beforeend', Object.entries(CHAINS).map(([k, v]) => `<option value="${k}">${esc(v.name)}</option>`).join(''));
+  ['#fType', '#fChain', '#fTodo', '#fIgnored'].forEach(s => $(s).onchange = renderTxs);
   $('#addTxBtn').onclick = () => openTx(null);
   $('#ledgerCsv').onclick = exportLedger;
   $('#dType').onchange = setFiatLabels;
@@ -1187,6 +1253,7 @@ function init() {
     navigator.serviceWorker.addEventListener('controllerchange', () => { if (!reloaded && !syncing) { reloaded = true; location.reload(); } });
   }
   $('#updBtn').onclick = forceUpdate;
+  $('#reconBtn').onclick = () => compareBalances().catch(e => { $('#recon').textContent = e.message; $('#reconBtn').disabled = false; });
   const ac = autoClean(); if (ac.fakes + ac.swaps + ac.dupes) saveDB();
   show(DB.txs.length || DB.wallets.length || cloudConfigured() ? 'portfolio' : 'setup');
   // pull changes from other devices when the app opens or comes back to the foreground
